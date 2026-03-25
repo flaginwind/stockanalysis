@@ -57,6 +57,17 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Use signal date YYYYMMDD. Default: latest common available date",
     )
+    parser.add_argument(
+        "--positions-source",
+        choices=["file", "backtest"],
+        default="file",
+        help="How to initialize current positions: file or backtest trade ledgers",
+    )
+    parser.add_argument(
+        "--backtest-tag",
+        default="rci_ma_bt",
+        help="Backtest trade file tag used by positions-source=backtest (trades_<TICKER>_<TAG>.csv)",
+    )
 
     parser.add_argument(
         "--strategy",
@@ -180,6 +191,83 @@ def load_latest_signal_for_ticker(
     }
 
 
+def load_signal_frame_for_ticker(
+    ticker: str,
+    csv_path: Path,
+    args: argparse.Namespace,
+    as_of_date: str | None,
+) -> pd.DataFrame | None:
+    raw_df = pd.read_csv(csv_path)
+    signal_args = SimpleNamespace(
+        strategy=args.strategy,
+        fast_ma=args.fast_ma,
+        slow_ma=args.slow_ma,
+        vol_ma=args.vol_ma,
+        breakout_window=args.breakout_window,
+        exit_window=args.exit_window,
+        rci_period=args.rci_period,
+        rci_entry=args.rci_entry,
+        rci_exit=args.rci_exit,
+    )
+    df = bt.prepare_dataframe(raw_df, signal_args)
+    if df.empty:
+        return None
+
+    if as_of_date:
+        df = df[df["trade_date"].astype(str) <= as_of_date]
+        if df.empty:
+            return None
+
+    df = df.copy()
+    df["ticker"] = ticker
+    df["score"] = df.apply(lambda row: score_row(row, args.strategy), axis=1)
+    keep_cols = ["ticker", "trade_date", "close", "entry_signal", "exit_signal", "score"]
+    return df[keep_cols]
+
+
+def load_positions_from_backtest(
+    tickers: list[str],
+    result_dir: Path,
+    backtest_tag: str,
+    as_of_date: str,
+) -> dict[str, dict[str, str | int]]:
+    positions: dict[str, dict[str, str | int]] = {}
+    for ticker in tickers:
+        trades_path = result_dir / f"trades_{ticker}_{backtest_tag}.csv"
+        if not trades_path.exists():
+            continue
+
+        try:
+            trades_df = pd.read_csv(trades_path)
+        except Exception:
+            continue
+
+        if trades_df.empty or "side" not in trades_df.columns or "trade_date" not in trades_df.columns:
+            continue
+
+        trades_df = trades_df.copy()
+        trades_df["trade_date"] = trades_df["trade_date"].astype(str).str.replace("-", "", regex=False)
+        trades_df = trades_df[trades_df["trade_date"] <= as_of_date]
+        if trades_df.empty:
+            continue
+
+        last_row = trades_df.iloc[-1]
+        side = str(last_row["side"]).upper().strip()
+        if side != "BUY":
+            continue
+
+        qty = int(last_row.get("quantity", 0))
+        if qty <= 0:
+            continue
+
+        positions[ticker] = {
+            "quantity": qty,
+            "buy_date": str(last_row["trade_date"]),
+        }
+
+    return positions
+
+
 def build_output_path(args: argparse.Namespace, signal_date: str) -> Path:
     if args.output:
         return Path(args.output)
@@ -227,25 +315,57 @@ def main() -> int:
         print("No CSV files found")
         return 1
 
-    try:
-        positions = load_positions(Path(args.positions_file) if args.positions_file else None)
-    except ValueError as exc:
-        print(exc)
-        return 1
-
-    # Build latest signal snapshot per ticker.
-    signal_rows: dict[str, dict[str, float | str | bool]] = {}
+    # Build signal frame per ticker.
+    signal_frames: dict[str, pd.DataFrame] = {}
     for ticker, csv_path in targets.items():
-        row = load_latest_signal_for_ticker(ticker, csv_path, args, args.as_of_date)
-        if row is not None:
-            signal_rows[ticker] = row
+        frame = load_signal_frame_for_ticker(ticker, csv_path, args, args.as_of_date)
+        if frame is not None:
+            signal_frames[ticker] = frame
 
-    if not signal_rows:
+    if not signal_frames:
         print("No signal rows available for selected date/universe")
         return 1
 
-    # Use the most recent date among available signals.
-    signal_date = max(str(r["trade_date"]) for r in signal_rows.values())
+    if args.as_of_date:
+        signal_date = args.as_of_date
+    else:
+        # Align on latest common available date across selected tickers.
+        latest_dates = [str(frame.iloc[-1]["trade_date"]) for frame in signal_frames.values()]
+        signal_date = min(latest_dates)
+
+    # Build latest signal snapshot per ticker at signal_date.
+    signal_rows: dict[str, dict[str, float | str | bool]] = {}
+    for ticker, frame in signal_frames.items():
+        row_df = frame[frame["trade_date"].astype(str) <= signal_date]
+        if row_df.empty:
+            continue
+        row = row_df.iloc[-1]
+        signal_rows[ticker] = {
+            "ticker": ticker,
+            "trade_date": str(row["trade_date"]),
+            "close": float(row["close"]),
+            "entry_signal": bool(row["entry_signal"]),
+            "exit_signal": bool(row["exit_signal"]),
+            "score": float(row["score"]),
+        }
+
+    if not signal_rows:
+        print("No signal rows available for selected signal date")
+        return 1
+
+    if args.positions_source == "backtest":
+        positions = load_positions_from_backtest(
+            tickers=sorted(signal_rows.keys()),
+            result_dir=RESULT_DIR,
+            backtest_tag=str(args.backtest_tag),
+            as_of_date=str(signal_date),
+        )
+    else:
+        try:
+            positions = load_positions(Path(args.positions_file) if args.positions_file else None)
+        except ValueError as exc:
+            print(exc)
+            return 1
 
     cash = float(args.available_cash)
     suggestions: list[dict[str, float | int | str]] = []
@@ -387,6 +507,7 @@ def main() -> int:
 
     print("Daily suggestion generated")
     print(f"Signal date: {signal_date}")
+    print(f"Positions source: {args.positions_source}")
     print(f"BUY count: {buy_count}")
     print(f"SELL count: {sell_count}")
     print(f"Ending cash (estimated): {cash:.2f}")
